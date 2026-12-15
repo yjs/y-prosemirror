@@ -748,19 +748,6 @@ export const createNodeFromYElement = (
         children.push(n)
       }
     } else {
-      // If the next ytext exists and was created by us, move the content to the current ytext.
-      // This is a fix for #160 -- duplication of characters when two Y.Text exist next to each
-      // other.
-      const nextytext = /** @type {Y.ContentType} */ (type._item.right?.content)?.type
-      if (nextytext instanceof Y.Text && !nextytext._item.deleted && nextytext._item.id.client === nextytext.doc.clientID) {
-        type.applyDelta([
-          { retain: type.length },
-          ...nextytext.toDelta()
-        ])
-        nextytext.doc.transact(tr => {
-          nextytext._item.delete(tr)
-        })
-      }
       // now create the prosemirror text nodes
       const ns = createTextNodesFromYText(
         type,
@@ -1130,6 +1117,90 @@ const marksToAttributes = (marks, meta) => {
 }
 
 /**
+ * ProseMirror coalesces text across a removed inline node. Keep the original
+ * Y.XmlTexts: deleting one also discards concurrent inserts into it (#293).
+ * Map their boundaries through the text edit and split the new run there.
+ *
+ * @param {Y.XmlText[]} texts
+ * @param {PModel.Node[]} nodes
+ * @param {BindingMetadata} meta
+ */
+const updateYTextRun = (texts, nodes, meta) => {
+  const before = texts.map(text => ytextTrans(text).str).join('')
+  const after = PModel.Fragment.fromArray(nodes)
+  const { index, remove, insert } = simpleDiff(before, nodes.map(n => n.text).join(''))
+  let offset = 0
+  let from = 0
+  texts.forEach(text => {
+    offset += text.length
+    // A boundary inside the replaced range moves to the end of the insertion.
+    const to = offset < index ? offset : math.max(index, offset - remove) + insert.length
+    const part = []
+    after.cut(from, to).forEach(node => part.push(node))
+    if (!equalYTextPText(text, part)) {
+      updateYText(text, part, meta)
+    }
+    from = to
+  })
+}
+
+/**
+ * Match surviving inline elements first. Each gap can now contain multiple
+ * Y.XmlTexts, both after a deletion and after concurrent typing (#161).
+ * Leave insertions of new inline elements to the regular child reconciliation.
+ *
+ * @param {{transact: Function}} y
+ * @param {Y.XmlFragment} parent
+ * @param {NormalizedPNodeContent} pChildren
+ * @param {Array<Y.XmlElement|Y.XmlText|Y.XmlHook>} yChildren
+ * @param {number} start
+ * @param {BindingMetadata} meta
+ */
+const updateInlineRuns = (y, parent, pChildren, yChildren, start, meta) => {
+  let from = 0
+  const gaps = []
+  let nodes = []
+  for (let pos = 0; pos <= pChildren.length; pos++) {
+    const next = pChildren[pos]
+    if (next instanceof Array) {
+      nodes = next
+      continue
+    }
+    let end = from
+    const texts = []
+    for (; end < yChildren.length; end++) {
+      const child = yChildren[end]
+      if (child instanceof Y.XmlText) {
+        texts.push(child)
+      } else if (next && child instanceof Y.XmlElement && matchNodeName(child, next)) {
+        break
+      }
+    }
+    if (next && end === yChildren.length) return false
+    gaps.push({ from, end, texts, nodes, next })
+    nodes = []
+    from = end + 1
+  }
+  // Work backwards so removing a separator doesn't shift the other indices.
+  gaps.reverse().forEach(({ from, end, texts, nodes, next }) => {
+    const element = yChildren[end]
+    if (element instanceof Y.XmlElement) updateYFragment(y, element, next, meta)
+    for (let i = end - 1; i >= from; i--) {
+      if (!(yChildren[i] instanceof Y.XmlText)) {
+        meta.mapping.delete(yChildren[i])
+        parent.delete(start + i, 1)
+      }
+    }
+    if (texts.length > 0) {
+      updateYTextRun(texts, nodes, meta)
+    } else if (nodes.length > 0) {
+      parent.insert(start + from, [createTypeFromTextNodes(nodes, meta)])
+    }
+  })
+  return true
+}
+
+/**
  * Update a yDom node by syncing the current content of the prosemirror node.
  *
  * This is a y-prosemirror internal feature that you can use at your own risk.
@@ -1205,6 +1276,10 @@ export const updateYFragment = (y, yDomFragment, pNode, meta) => {
     }
   }
   y.transact(() => {
+    if (pNode.inlineContent && yChildCnt > 1 && yChildCnt > pChildCnt && updateInlineRuns(
+      y, yDomFragment, pChildren.slice(left, pChildCnt - right),
+      yChildren.slice(left, yChildCnt - right), left, meta
+    )) return
     // try to compare and update
     while (yChildCnt - left - right > 0 && pChildCnt - left - right > 0) {
       const leftY = yChildren[left]

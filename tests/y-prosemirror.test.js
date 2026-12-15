@@ -261,6 +261,60 @@ export const testEmptyParagraph = (_tc) => {
   )
 }
 
+// A peer can still insert into the text after a removed inline node (#293).
+export const testConcurrentInlineEdits = () => {
+  for (const [from, to, replacement, expected] of [
+    [3, 4, '', 'abcXd'], // remove just the hard break
+    [4, 6, '', 'abX'], // clear the right text
+    [1, 6, '', 'X'], // clear the paragraph
+    [1, 6, 'new', 'newX'] // replace the paragraph content
+  ]) {
+    const a = new Y.Doc()
+    const b = new Y.Doc()
+    const viewA = createNewProsemirrorView(a)
+    const viewB = createNewProsemirrorView(b)
+    viewA.dispatch(viewA.state.tr.insert(1, [
+      schema.text('ab'), schema.node('hard_break'), schema.text('cd')
+    ]))
+    Y.applyUpdate(b, Y.encodeStateAsUpdate(a))
+    viewA.dispatch(viewA.state.tr.insertText(replacement, from, to))
+    viewB.dispatch(viewB.state.tr.insertText('X', 5))
+    const updateA = Y.encodeStateAsUpdate(a)
+    const updateB = Y.encodeStateAsUpdate(b)
+    Y.applyUpdate(a, updateB)
+    Y.applyUpdate(b, updateA)
+    t.compareStrings(viewA.state.doc.textContent, expected)
+    t.assert(viewA.state.doc.eq(viewB.state.doc))
+    viewA.destroy()
+    viewB.destroy()
+  }
+}
+
+export const testEditAfterInlineJoin = () => {
+  const a = new Y.Doc()
+  const b = new Y.Doc()
+  const viewA = createNewProsemirrorView(a)
+  const viewB = createNewProsemirrorView(b)
+  const br = schema.node('hard_break')
+  const strong = schema.mark('strong')
+  viewA.dispatch(viewA.state.tr.insert(1, [
+    schema.text('ab'), br, schema.text('😀d', [strong]), br, schema.text('ef')
+  ]))
+  viewA.dispatch(viewA.state.tr.delete(3, 4))
+  Y.applyUpdate(b, Y.encodeStateAsUpdate(a))
+  viewA.dispatch(viewA.state.tr.insertText('!', 9))
+  viewB.dispatch(viewB.state.tr.insertText('X', 5))
+  Y.applyUpdate(a, Y.encodeStateAsUpdate(b))
+  Y.applyUpdate(b, Y.encodeStateAsUpdate(a))
+  const expected = schema.node('paragraph', null, [
+    schema.text('ab'), schema.text('😀Xd', [strong]), br, schema.text('ef!')
+  ])
+  t.assert(viewA.state.doc.firstChild.eq(expected))
+  t.assert(viewB.state.doc.firstChild.eq(expected))
+  viewA.destroy()
+  viewB.destroy()
+}
+
 /**
  * Test duplication issue https://github.com/yjs/y-prosemirror/issues/161
  *
