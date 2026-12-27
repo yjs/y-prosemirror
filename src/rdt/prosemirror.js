@@ -321,6 +321,16 @@ export class ProsemirrorRdt extends ObservableV2 {
    * @return {boolean} whether the dispatch landed (was not filtered away)
    */
   _dispatch (tr) {
+    // A foreign change must not clobber the local user's stored marks:
+    // adding steps to the transaction clears them, so a remote edit would
+    // silently cancel a mark toggled at the caret (e.g. Ctrl+B before
+    // typing). Restore them when the caret survives the change and its
+    // parent still allows them. An empty set (mark toggled off) counts.
+    const storedMarks = this.view.state.storedMarks
+    if (storedMarks != null && tr.selection.empty) {
+      const parent = tr.selection.$from.parent
+      tr.setStoredMarks(storedMarks.filter(mark => parent.type.allowsMarkType(mark.type)))
+    }
     tr.setMeta('addToHistory', false)
     tr.setMeta('y-sync-transaction', this.getMeta())
     const docBefore = this.view.state.doc

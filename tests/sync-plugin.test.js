@@ -3,7 +3,7 @@ import * as YPM from '@y/prosemirror'
 import * as d from 'lib0/delta'
 import * as t from 'lib0/testing'
 import * as promise from 'lib0/promise'
-import { EditorState, Plugin } from 'prosemirror-state'
+import { EditorState, Plugin, TextSelection } from 'prosemirror-state'
 import { schema } from 'prosemirror-schema-basic'
 import { EditorView } from 'prosemirror-view'
 
@@ -386,4 +386,44 @@ export const testDestroyedRdtsDropReferences = () => {
   t.assert(YPM.usableTransformer(YPM.ySyncPluginKey.getState(retainedState)) === null, 'the retained state maps nothing through the destroyed binding')
   view.destroy()
   ydoc.destroy()
+}
+
+/**
+ * A remote change must not clear the local user's stored marks: toggling a
+ * mark at the caret (Ctrl+B before typing) survives a foreign edit elsewhere
+ * in the document, and so does toggling it off at the end of marked text.
+ */
+export const testRemoteChangePreservesStoredMarks = () => {
+  const ydoc = new Y.Doc()
+  const ytype = ydoc.get('prosemirror')
+  ytype.applyDelta(d.create().insert([
+    d.create('paragraph', {}, 'First'),
+    d.create('paragraph', {}, 'Second ')
+  ]).done())
+  const view = createView(EditorState.create({ schema, plugins: [YPM.syncPlugin()] }))
+  try {
+    YPM.configureYProsemirror({ ytype })(view.state, view.dispatch)
+    view.dispatch(view.state.tr.setSelection(TextSelection.atEnd(view.state.doc)))
+    view.dispatch(view.state.tr.addStoredMark(schema.marks.strong.create()))
+    t.compare(view.state.storedMarks?.map(mark => mark.type.name), ['strong'])
+    // a remote edit in the first paragraph
+    ytype.applyDelta(d.create().modify(d.create().insert('x')).done())
+    t.compare(view.state.doc.textContent, 'xFirstSecond ')
+    t.compare(view.state.storedMarks?.map(mark => mark.type.name), ['strong'], 'stored marks survive a remote change')
+    view.dispatch(view.state.tr.insertText('word'))
+    t.compare(/** @type {any} */ (view.state.doc.lastChild).toJSON().content, [
+      { type: 'text', text: 'Second ' },
+      { type: 'text', marks: [{ type: 'strong' }], text: 'word' }
+    ])
+    // toggling the mark off at the end of the marked text survives too
+    view.dispatch(view.state.tr.removeStoredMark(schema.marks.strong))
+    t.compare(view.state.storedMarks, [])
+    ytype.applyDelta(d.create().modify(d.create().insert('y')).done())
+    t.compare(view.state.storedMarks, [], 'an empty stored-mark set survives a remote change')
+    view.dispatch(view.state.tr.insertText('plain'))
+    t.compare(/** @type {any} */ (view.state.doc.lastChild).toJSON().content.at(-1), { type: 'text', text: 'plain' })
+  } finally {
+    view.destroy()
+    ydoc.destroy()
+  }
 }
